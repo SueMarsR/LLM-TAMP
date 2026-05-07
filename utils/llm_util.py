@@ -2,14 +2,25 @@ import abc
 import httpx
 import logging
 import numpy as np
+import os
 from retry import retry
 from pathlib import Path
 from utils.io_util import load_json
 from openai import OpenAI
 
+# When VLLM_BASE_URL is set, route all LLM calls to the local vLLM server.
+_VLLM_BASE_URL = os.getenv("VLLM_BASE_URL", "http://localhost:8001/v1")
+_VLLM_MODEL = os.getenv("VLLM_MODEL", "qwen3-vl-8b")
+_QWEN3_NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 
 openai_keys_folder = Path(__file__).resolve().parent.parent / "openai_keys"
-OPENAI_KEYS = load_json(openai_keys_folder / "openai_key.json")
+_key_file = openai_keys_folder / "openai_key.json"
+if _VLLM_BASE_URL:
+    OPENAI_KEYS = {"key": "EMPTY", "org": "", "proxy": None}
+elif _key_file.exists():
+    OPENAI_KEYS = load_json(_key_file)
+else:
+    OPENAI_KEYS = {"key": os.getenv("OPENAI_API_KEY", "EMPTY"), "org": "", "proxy": None}
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +38,7 @@ def connect_openai(
     # stop,
     response_format,
 ):
-    return client.chat.completions.create(
+    kwargs = dict(
         model=engine,
         messages=messages,
         temperature=temperature,
@@ -37,6 +48,9 @@ def connect_openai(
         presence_penalty=presence_penalty,
         response_format=response_format,
     )
+    if _VLLM_BASE_URL:
+        kwargs["extra_body"] = _QWEN3_NO_THINK
+    return client.chat.completions.create(**kwargs)
 
 
 class GPT_Chat:
@@ -58,17 +72,21 @@ class GPT_Chat:
         self.presence_penalty = presence_penalty
         self.stop = stop
 
-        # add key
-        self.client = OpenAI(
-            api_key=OPENAI_KEYS["key"],
-            organization=OPENAI_KEYS["org"],
-            timeout=60,
-            max_retries=5,
-            http_client=httpx.Client(
-                proxies=OPENAI_KEYS["proxy"],
-                transport=httpx.HTTPTransport(local_address="0.0.0.0"),
-            ),
-        )
+        # add key — use local vLLM if VLLM_BASE_URL is set
+        if _VLLM_BASE_URL:
+            self.engine = _VLLM_MODEL
+            self.client = OpenAI(base_url=_VLLM_BASE_URL, api_key="EMPTY", timeout=120)
+        else:
+            self.client = OpenAI(
+                api_key=OPENAI_KEYS["key"],
+                organization=OPENAI_KEYS["org"] or None,
+                timeout=60,
+                max_retries=5,
+                http_client=httpx.Client(
+                    proxies=OPENAI_KEYS.get("proxy"),
+                    transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+                ) if OPENAI_KEYS.get("proxy") else None,
+            )
 
     def get_response(
         self,
@@ -120,7 +138,10 @@ class GPT_Chat:
 
 class LLMBase(abc.ABC):
     def __init__(self, use_gpt_4: bool, *args, **kwargs):
-        engine = "gpt-4-0125-preview" if use_gpt_4 else "gpt-3.5-turbo"
+        if _VLLM_BASE_URL:
+            engine = _VLLM_MODEL
+        else:
+            engine = "gpt-4-0125-preview" if use_gpt_4 else "gpt-3.5-turbo"
         self.llm_gpt = GPT_Chat(engine=engine)
 
     def prompt_llm(self, prompt: str, temperature: float = 0.0, force_json: bool = False):
